@@ -1,0 +1,89 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string] $AvdName
+)
+
+$ErrorActionPreference = 'Stop'
+$escapedName = [regex]::Escape($AvdName)
+$nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
+$avdPattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
+$emulatorFilter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
+
+function Get-TargetEmulatorProcesses {
+    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter $emulatorFilter -ErrorAction Stop)
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate.CommandLine)) {
+            throw "Cannot inspect emulator PID $($candidate.ProcessId). Run the tests as the same Windows user as the emulator."
+        }
+        if ($candidate.CommandLine -match $avdPattern) { $candidate }
+    }
+}
+
+try {
+    Write-Host "[INFO] Emulator helper script: $PSCommandPath"
+    # Validate the assembled pattern before querying or terminating processes.
+    [void][regex]::new($avdPattern)
+    # Stop the launcher first when present; its child processes belong to this AVD.
+    $targets = @(Get-TargetEmulatorProcesses | Sort-Object {
+        if ($_.Name -ieq 'emulator.exe') { 0 } else { 1 }
+    })
+    if ($targets.Count -eq 0) {
+        Write-Host "[INFO] No running emulator matched AVD '$AvdName'."
+        exit 0
+    }
+
+    foreach ($target in $targets) {
+        $nativeId = [int]$target.ProcessId
+        $handle = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
+        if ($null -eq $handle) { continue }
+        try {
+            # Hold the process handle and recheck identity before using its PID.
+            try {
+                $heldHandle = $handle.Handle
+                if ($null -eq $heldHandle -or $heldHandle -eq [IntPtr]::Zero) {
+                    throw "Cannot open a handle for emulator PID $nativeId."
+                }
+            }
+            catch {
+                # The launcher may have already terminated this child process.
+                $stillRunning = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
+                if ($null -eq $stillRunning) { continue }
+                $stillRunning.Dispose()
+                throw
+            }
+            $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
+            if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
+                ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
+                continue
+            }
+
+            Write-Host "[INFO] Force-stopping AVD '$AvdName', PID $nativeId."
+            $killArgs = @('/PID', "$nativeId", '/T', '/F')
+            Start-Process -FilePath 'taskkill.exe' -ArgumentList $killArgs -NoNewWindow -Wait -ErrorAction Stop
+            if (!$handle.WaitForExit(30000)) {
+                throw "Emulator PID $nativeId did not exit within 30 seconds."
+            }
+        }
+        finally {
+            if ($null -ne $handle) { $handle.Dispose() }
+        }
+    }
+
+    $remaining = @(Get-TargetEmulatorProcesses)
+    if ($remaining.Count -gt 0) {
+        throw "Emulator processes for AVD '$AvdName' are still running."
+    }
+    Write-Host "[INFO] AVD '$AvdName' has been stopped."
+    exit 0
+}
+catch {
+    $failure = $_
+    Write-Host "[ERROR] $($failure.Exception.Message)"
+    Write-Host $failure.InvocationInfo.PositionMessage
+    Write-Host $failure.ScriptStackTrace
+    Write-Host "[ERROR] AVD pattern: $avdPattern"
+    exit 1
+}
