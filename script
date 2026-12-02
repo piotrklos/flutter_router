@@ -42,16 +42,20 @@ try {
         try {
             # Hold the process handle and recheck identity before using its PID.
             try {
-                $heldHandle = $handle.Handle
+                # Call the getter explicitly so PowerShell does not hide its exception.
+                $heldHandle = $handle.get_Handle()
                 if ($null -eq $heldHandle -or $heldHandle -eq [IntPtr]::Zero) {
                     throw "Cannot open a handle for emulator PID $nativeId."
                 }
             }
             catch {
                 # The launcher may have already terminated this child process.
-                $stillRunning = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
-                if ($null -eq $stillRunning) { continue }
-                $stillRunning.Dispose()
+                # Requery current process identity; a Process object alone can be stale.
+                $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
+                if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
+                    ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
+                    continue
+                }
                 throw
             }
             $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
@@ -82,6 +86,11 @@ try {
 catch {
     $failure = $_
     Write-Host "[ERROR] $($failure.Exception.Message)"
+    $cause = $failure.Exception
+    while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+    if ($cause -is [System.ComponentModel.Win32Exception]) {
+        Write-Host "[ERROR] Windows error $($cause.NativeErrorCode): $($cause.Message)"
+    }
     Write-Host $failure.InvocationInfo.PositionMessage
     Write-Host $failure.ScriptStackTrace
     Write-Host "[ERROR] AVD pattern: $avdPattern"
