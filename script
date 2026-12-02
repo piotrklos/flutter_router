@@ -1,98 +1,55 @@
-#requires -Version 5.1
-[CmdletBinding()]
-param(
-    [Parameter(Mandatory = $true)]
-    [ValidateNotNullOrEmpty()]
-    [string] $AvdName
-)
+#!/usr/bin/env bash
 
-$ErrorActionPreference = 'Stop'
-$escapedName = [regex]::Escape($AvdName)
-$nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
-$avdPattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
-$emulatorFilter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
+# Source this file from the test script after changing to the project directory.
+node_cmd='node.exe' # Use the full path if Node.js is not on PATH.
+appium_js='./node_modules/appium/index.js'
+appium_host='127.0.0.1'
+appium_port=4723
+appium_pid=''
 
-function Get-TargetEmulatorProcesses {
-    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter $emulatorFilter -ErrorAction Stop)
-    foreach ($candidate in $candidates) {
-        if ([string]::IsNullOrWhiteSpace($candidate.CommandLine)) {
-            throw "Cannot inspect emulator PID $($candidate.ProcessId). Run the tests as the same Windows user as the emulator."
-        }
-        if ($candidate.CommandLine -match $avdPattern) { $candidate }
-    }
+stop_appium() {
+    # Stop only the process started by this script.
+    if [[ -n "$appium_pid" ]]; then
+        kill "$appium_pid" 2>/dev/null || true
+        wait "$appium_pid" 2>/dev/null || true
+        appium_pid=''
+    fi
 }
 
-try {
-    Write-Host "[INFO] Emulator helper script: $PSCommandPath"
-    # Validate the assembled pattern before querying or terminating processes.
-    [void][regex]::new($avdPattern)
-    # Stop the launcher first when present; its child processes belong to this AVD.
-    $targets = @(Get-TargetEmulatorProcesses | Sort-Object {
-        if ($_.Name -ieq 'emulator.exe') { 0 } else { 1 }
-    })
-    if ($targets.Count -eq 0) {
-        Write-Host "[INFO] No running emulator matched AVD '$AvdName'."
-        exit 0
-    }
+start_appium() {
+    local attempt appium_log url
+    url="http://$appium_host:$appium_port/status"
+    appium_log="scenario-logs/appium-${number:-manual}.log"
+    stop_appium
 
-    foreach ($target in $targets) {
-        $nativeId = [int]$target.ProcessId
-        $handle = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
-        if ($null -eq $handle) { continue }
-        try {
-            # Hold the process handle and recheck identity before using its PID.
-            try {
-                # Call the getter explicitly so PowerShell does not hide its exception.
-                $heldHandle = $handle.get_Handle()
-                if ($null -eq $heldHandle -or $heldHandle -eq [IntPtr]::Zero) {
-                    throw "Cannot open a handle for emulator PID $nativeId."
-                }
-            }
-            catch {
-                # The launcher may have already terminated this child process.
-                # Requery current process identity; a Process object alone can be stale.
-                $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
-                if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
-                    ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
-                    continue
-                }
-                throw
-            }
-            $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
-            if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
-                ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
-                continue
-            }
+    if ! command -v curl >/dev/null 2>&1; then
+        echo '[ERROR] curl is required to check Appium readiness.' >&2
+        return 1
+    fi
+    if curl --noproxy '*' -s --max-time 1 -o /dev/null "$url" 2>/dev/null; then
+        echo "[ERROR] A server already responds on port $appium_port. Stop the existing Appium server first." >&2
+        return 1
+    fi
+    mkdir -p scenario-logs || return 1
 
-            Write-Host "[INFO] Force-stopping AVD '$AvdName', PID $nativeId."
-            $killArgs = @('/PID', "$nativeId", '/T', '/F')
-            Start-Process -FilePath 'taskkill.exe' -ArgumentList $killArgs -NoNewWindow -Wait -ErrorAction Stop
-            if (!$handle.WaitForExit(30000)) {
-                throw "Emulator PID $nativeId did not exit within 30 seconds."
-            }
-        }
-        finally {
-            if ($null -ne $handle) { $handle.Dispose() }
-        }
-    }
+    # Start Node directly so the stored PID belongs to the server process.
+    "$node_cmd" "$appium_js" --address "$appium_host" --port "$appium_port" \
+        </dev/null > "$appium_log" 2>&1 &
+    appium_pid=$!
 
-    $remaining = @(Get-TargetEmulatorProcesses)
-    if ($remaining.Count -gt 0) {
-        throw "Emulator processes for AVD '$AvdName' are still running."
-    }
-    Write-Host "[INFO] AVD '$AvdName' has been stopped."
-    exit 0
-}
-catch {
-    $failure = $_
-    Write-Host "[ERROR] $($failure.Exception.Message)"
-    $cause = $failure.Exception
-    while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
-    if ($cause -is [System.ComponentModel.Win32Exception]) {
-        Write-Host "[ERROR] Windows error $($cause.NativeErrorCode): $($cause.Message)"
-    }
-    Write-Host $failure.InvocationInfo.PositionMessage
-    Write-Host $failure.ScriptStackTrace
-    Write-Host "[ERROR] AVD pattern: $avdPattern"
-    exit 1
+    for ((attempt=0; attempt<30; attempt++)); do
+        kill -0 "$appium_pid" 2>/dev/null || break
+        if curl --noproxy '*' -fsS --max-time 1 "$url" 2>/dev/null |
+            grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
+            if kill -0 "$appium_pid" 2>/dev/null; then
+                echo "Appium ready: http://$appium_host:$appium_port"
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+
+    echo "[ERROR] Appium did not become ready. See $appium_log" >&2
+    stop_appium
+    return 1
 }
