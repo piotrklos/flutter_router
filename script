@@ -1,164 +1,86 @@
 #!/usr/bin/env bash
 
-# Set these values to match your working Maven command.
-runner='RUNNER_CLASS'
-environment_name='ENV'
-app_url='C:/apps/app.apk'
-user='Internal'
-settings='' # Optional, e.g. C:/Users/login/.m2/settings.xml
-maven_cmd='./mvnw.cmd' # Git Bash on Windows. On Linux/macOS, use ./mvnw.
-restart_appium=false # Set to true to restart Appium before each feature file.
+# Leave empty to detect the AVD directory, or set a custom path containing AVD .ini files.
+android_avd_home=''
 
-# Keep the window open and stop any Appium process managed by this script.
-trap 'if [[ "$restart_appium" == true ]] && declare -F stop_appium >/dev/null; then stop_appium; fi; if [[ -t 0 ]]; then read -r -p "Press Enter to close this window..." _; fi' EXIT
+# Source this file from the test script after changing to the project directory.
+node_cmd='node.exe' # Use the full path if Node.js is not on PATH.
+appium_js='./node_modules/appium/index.js'
+appium_host='127.0.0.1'
+appium_port=4723
+appium_pid=''
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
-input=${1:-features.txt}
-if (($# > 1)); then
-    echo 'Usage: bash run-features.sh [features.txt]' >&2
-    exit 1
-fi
-[[ -f "$input" && -r "$input" ]] || { echo 'Feature list file not found or not readable.' >&2; exit 1; }
-if [[ "$input" -ef success.txt || "$input" -ef errors.txt ]]; then
-    echo 'The input file cannot also be an output file.' >&2
-    exit 1
-fi
-[[ -f "$maven_cmd" ]] || { echo 'Maven Wrapper not found.' >&2; exit 1; }
-if [[ -n "$settings" && ! -f "$settings" ]]; then
-    echo 'The configured settings.xml file does not exist.' >&2
-    exit 1
-fi
-cmd_special=$'[\r\n"&|<>^%!()]'
-if [[ "$maven_cmd" == *.cmd && "$runner$environment_name$app_url$user$settings$PWD" =~ $cmd_special ]]; then
-    echo 'For mvnw.cmd, use paths and settings without CMD special characters.' >&2
-    exit 1
-fi
-# Read the complete list before opening output files.
-features=()
-while IFS= read -r feature || [[ -n "$feature" ]]; do
-    feature=${feature%$'\r'} # Handle Windows line endings.
-    feature=${feature#$'\xef\xbb\xbf'} # Remove an optional UTF-8 BOM.
-    [[ -z ${feature//[[:space:]]/} || "$feature" =~ ^[[:space:]]*# ]] && continue
-    if [[ "$feature" -ef success.txt || "$feature" -ef errors.txt ]]; then
-        echo 'A feature file cannot also be an output file.' >&2
-        exit 1
+stop_appium() {
+    # Stop only the process started by this script.
+    if [[ -n "$appium_pid" ]]; then
+        kill "$appium_pid" 2>/dev/null || true
+        wait "$appium_pid" 2>/dev/null || true
+        appium_pid=''
     fi
-    features+=("$feature")
-done < "$input"
-if ((${#features[@]} == 0)); then
-    echo 'No feature paths found in the input file.' >&2
-    exit 1
-fi
-if [[ "$restart_appium" == true ]]; then
-    source './appium-control.sh' || exit 1
-fi
-
-mkdir -p feature-logs || exit 1
-run_log_dir=$(mktemp -d "feature-logs/run-$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
-appium_log_dir=$run_log_dir
-: > success.txt || exit 1
-: > errors.txt || exit 1
-total_start=$SECONDS
-number=0
-failed=0
-args=(clean install "-Dtest=$runner" "-DENVIROMENT=$environment_name"
-      "-DAPP_URL=$app_url" "-DUSER=$user" -Dstyle.color=never -Dsurefire.printSummary=true)
-[[ -n "$settings" ]] && args+=(-s "$settings")
-
-record_feature_error() {
-    local reason=$1 detail
-    failed=1
-    elapsed=$((SECONDS - start))
-    detail=$(grep -v '^\[RUNNER\]' "$log" | grep -m 1 -E 'AssertionError|Exception|Caused by:' || grep -m 1 '\[ERROR\]' "$log" || true)
-    detail=${detail%$'\r'}
-    printf '[ERROR] %s | %s | time=%ss | %s | %s | log=%s\n' "$feature" "$stats" "$elapsed" "$reason" "${detail:0:400}" "$log" | tee -a errors.txt "$log"
 }
 
-printf 'Run logs: %s\n' "$run_log_dir"
-for feature in "${features[@]}"; do
-    ((number++))
-    log="$run_log_dir/$number.log"
-    start=$SECONDS
-    stats='tests=0 | passed=0 | failed=0 | skipped=0 | status=NOT_RUN'
-    if ! printf '[RUNNER] Feature: %s\n' "$feature" > "$log"; then
-        echo "[ERROR] Could not create feature log: $log" >&2
-        exit 1
-    fi
-    echo "Running feature: $feature"
-    if [[ "$feature" != *.feature || ! -f "$feature" ]]; then
-        record_feature_error 'Feature file not found or extension is not .feature'
-        continue
-    fi
-    feature_for_maven=$feature
-    if command -v cygpath >/dev/null 2>&1; then
-        if ! feature_for_maven=$(cygpath -m -- "$feature"); then
-            record_feature_error 'Could not convert the feature path for Maven'
-            continue
+start_appium() {
+    local attempt appium_log url avd_home_for_appium
+    url="http://$appium_host:$appium_port/status"
+    appium_log="${appium_log_dir:-scenario-logs}/appium-${number:-manual}.log"
+    stop_appium
+
+    avd_home_for_appium=$android_avd_home
+    if [[ -z "$avd_home_for_appium" ]]; then
+        if [[ -n "${ANDROID_AVD_HOME:-}" ]]; then
+            avd_home_for_appium=$ANDROID_AVD_HOME
+        elif [[ -n "${ANDROID_EMULATOR_HOME:-}" ]]; then
+            avd_home_for_appium="$ANDROID_EMULATOR_HOME/avd"
+        elif [[ -n "${ANDROID_USER_HOME:-}" ]]; then
+            avd_home_for_appium="$ANDROID_USER_HOME/avd"
+        elif [[ -n "${USERPROFILE:-}" ]]; then
+            avd_home_for_appium="$USERPROFILE/.android/avd"
         fi
     fi
-    if [[ "$feature_for_maven" == *,* || "$feature_for_maven" == *$'\n'* || "$feature_for_maven" == *$'\r'* ]]; then
-        record_feature_error 'Feature paths cannot contain commas or line breaks'
-        continue
-    fi
-    if [[ "$maven_cmd" == *.cmd && "$feature_for_maven" =~ $cmd_special ]]; then
-        record_feature_error 'CMD special characters are not supported. Use the Bash wrapper ./mvnw for this path.'
-        continue
-    fi
-    if [[ "$restart_appium" == true ]]; then
-        printf '[RUNNER] Appium server log: %s/appium-%s.log\n' "$run_log_dir" "$number" >> "$log"
-        if ! start_appium >> "$log" 2>&1; then
-            record_feature_error 'Appium failed to start; inspect the feature log'
-            continue
+    if [[ -n "$avd_home_for_appium" ]]; then
+        avd_home_for_appium=${avd_home_for_appium//\\//}
+        if [[ ! -d "$avd_home_for_appium" ]]; then
+            echo "[ERROR] AVD directory not found: $avd_home_for_appium" >&2
+            return 1
         fi
-    fi
-
-    run_args=("${args[@]}" "-Dcucumber.features=$feature_for_maven")
-    {
-        printf '[RUNNER] Command: %s' "$maven_cmd"
-        printf ' "%s"' "${run_args[@]}"
-        printf '\n'
-    } | tee -a "$log"
-    "$maven_cmd" "${run_args[@]}" </dev/null 2>&1 | tee -a "$log"
-    pipeline_status=("${PIPESTATUS[@]}")
-    code=${pipeline_status[0]}
-    log_code=${pipeline_status[1]}
-    if [[ "$restart_appium" == true ]]; then stop_appium >> "$log" 2>&1; fi
-    elapsed=$((SECONDS - start))
-    printf '[RUNNER] Maven exit code: %s\n' "$code" >> "$log"
-
-    # Keep the original Surefire summary parser.
-    summary=$(sed -nE 's/^(\[[^]]+\][[:space:]]*)?Tests run: ([0-9]+), Failures: ([0-9]+), Errors: ([0-9]+), Skipped: ([0-9]+).*/\2 \3 \4 \5/p' "$log" | tail -n 1)
-    read -r tests failures errors skipped <<< "$summary"
-    stats='tests=unknown | passed=unknown | failed=unknown | skipped=unknown'
-    summary_problem=''
-    if [[ -n "$summary" ]]; then
-        failed_tests=$((failures + errors))
-        passed_tests=$((tests - failed_tests - skipped))
-        if ((passed_tests < 0)); then
-            summary_problem='Inconsistent test summary'
-        else
-            stats="tests=$tests | passed=$passed_tests | failed=$failed_tests | skipped=$skipped"
+        if command -v cygpath >/dev/null 2>&1; then
+            if ! avd_home_for_appium=$(cygpath -m -- "$avd_home_for_appium"); then
+                echo '[ERROR] Could not convert the AVD directory path for Appium.' >&2
+                return 1
+            fi
         fi
-    fi
-    message=''
-    if ((log_code != 0)); then message="Could not write the complete Maven log; tee exit code: $log_code"
-    elif ((code != 0)); then message="Maven exit code: $code"
-    elif [[ -z "$summary" ]]; then message='Missing test summary'
-    elif [[ -n "$summary_problem" ]]; then message=$summary_problem
-    elif ((tests == 0)); then message='No tests were run; check the feature path and filters'
-    elif ((failures > 0 || errors > 0)); then message="Failures=$failures, Errors=$errors"
-    elif ((skipped > 0)); then message="Skipped tests: $skipped of $tests"
+        export ANDROID_AVD_HOME="$avd_home_for_appium"
+        echo "[INFO] Appium AVD directory: $ANDROID_AVD_HOME"
     fi
 
-    if [[ -z "$message" ]]; then
-        if ! printf '[PASS] %s | %s | time=%ss | log=%s\n' "$feature" "$stats" "$elapsed" "$log" | tee -a success.txt "$log"; then
-            echo "[ERROR] Could not write the result for feature: $feature" >&2
-            failed=1
+    if ! command -v curl >/dev/null 2>&1; then
+        echo '[ERROR] curl is required to check Appium readiness.' >&2
+        return 1
+    fi
+    if curl --noproxy '*' -s --max-time 1 -o /dev/null "$url" 2>/dev/null; then
+        echo "[ERROR] A server already responds on port $appium_port. Stop the existing Appium server first." >&2
+        return 1
+    fi
+    mkdir -p -- "${appium_log_dir:-scenario-logs}" || return 1
+
+    # Start Node directly so the stored PID belongs to the server process.
+    "$node_cmd" "$appium_js" --address "$appium_host" --port "$appium_port" \
+        </dev/null > "$appium_log" 2>&1 &
+    appium_pid=$!
+
+    for ((attempt=0; attempt<30; attempt++)); do
+        kill -0 "$appium_pid" 2>/dev/null || break
+        if curl --noproxy '*' -fsS --max-time 1 "$url" 2>/dev/null |
+            grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
+            if kill -0 "$appium_pid" 2>/dev/null; then
+                echo "Appium ready: http://$appium_host:$appium_port"
+                return 0
+            fi
         fi
-    else
-        record_feature_error "$message"
-    fi
-done
+        sleep 1
+    done
 
-printf 'Total time: %ss | Features processed: %s of %s\n' "$((SECONDS - total_start))" "$number" "${#features[@]}"
-exit "$failed"
+    echo "[ERROR] Appium did not become ready. See $appium_log" >&2
+    stop_appium
+    return 1
+}
