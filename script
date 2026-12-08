@@ -1,86 +1,92 @@
-#!/usr/bin/env bash
+// Add the same package declaration as your existing Cucumber hooks above the imports.
+import io.cucumber.java.Before;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
-# Leave empty to detect the AVD directory, or set a custom path containing AVD .ini files.
-android_avd_home=''
+public class PeriodicEmulatorRestartHooks {
+    private static final int RESTART_EVERY = 10;
+    private static final String AVD_NAME = "AVD_NAME";
+    private static final int EMULATOR_PORT = 5554;
+    private static int scenariosStarted = 0;
 
-# Source this file from the test script after changing to the project directory.
-node_cmd='node.exe' # Use the full path if Node.js is not on PATH.
-appium_js='./node_modules/appium/index.js'
-appium_host='127.0.0.1'
-appium_port=4723
-appium_pid=''
+    // Sequential scenarios only. Run before the hook that creates AndroidDriver.
+    @Before(order = Integer.MIN_VALUE)
+    public void restartEmulatorPeriodically() throws Exception {
+        // Validate startup configuration before stopping the current emulator.
+        Path startScript = requireScript("emulator.start.script", "tools/start-and-unlock-emulator.ps1");
+        int startTimeout = Integer.getInteger("emulator.start.timeout.seconds", 420);
+        if (startTimeout <= 0) {
+            throw new IllegalArgumentException("emulator.start.timeout.seconds must be positive.");
+        }
+        if (EMULATOR_PORT < 5554 || EMULATOR_PORT > 5682 || EMULATOR_PORT % 2 != 0) {
+            throw new IllegalArgumentException("EMULATOR_PORT must be even and between 5554 and 5682.");
+        }
+        boolean shouldRestart = scenariosStarted % RESTART_EVERY == 0;
+        System.out.printf("[INFO] Emulator restart check: scenario=%d, interval=%d, restart=%s.%n",
+                scenariosStarted + 1, RESTART_EVERY, shouldRestart);
+        if (shouldRestart) {
+            Path stopScript = requireScript("emulator.stop.script", "tools/force-stop-emulator.ps1");
+            System.out.printf("[INFO] Restarting AVD '%s' before scenario %d.%n",
+                    AVD_NAME, scenariosStarted + 1);
+            runHelper(stopScript, "stop", 90);
+        }
+        // The helper reuses a running AVD and submits the PIN only for the first unlock.
+        // This must finish before the existing hook constructs AndroidDriver.
+        runHelper(startScript, "start", startTimeout, "-EmulatorPort", Integer.toString(EMULATOR_PORT));
+        scenariosStarted++;
+    }
 
-stop_appium() {
-    # Stop only the process started by this script.
-    if [[ -n "$appium_pid" ]]; then
-        kill "$appium_pid" 2>/dev/null || true
-        wait "$appium_pid" 2>/dev/null || true
-        appium_pid=''
-    fi
-}
+    private static Path requireScript(String property, String defaultPath) {
+        Path script = Paths.get(System.getProperty(property, defaultPath)).toAbsolutePath().normalize();
+        if (!Files.isRegularFile(script)) {
+            throw new IllegalStateException("Emulator helper script not found: " + script
+                    + ". Working directory: " + System.getProperty("user.dir")
+                    + ". Copy the .ps1 file there or set -D" + property + " to its full path.");
+        }
+        return script;
+    }
 
-start_appium() {
-    local attempt appium_log url avd_home_for_appium
-    url="http://$appium_host:$appium_port/status"
-    appium_log="${appium_log_dir:-scenario-logs}/appium-${number:-manual}.log"
-    stop_appium
-
-    avd_home_for_appium=$android_avd_home
-    if [[ -z "$avd_home_for_appium" ]]; then
-        if [[ -n "${ANDROID_AVD_HOME:-}" ]]; then
-            avd_home_for_appium=$ANDROID_AVD_HOME
-        elif [[ -n "${ANDROID_EMULATOR_HOME:-}" ]]; then
-            avd_home_for_appium="$ANDROID_EMULATOR_HOME/avd"
-        elif [[ -n "${ANDROID_USER_HOME:-}" ]]; then
-            avd_home_for_appium="$ANDROID_USER_HOME/avd"
-        elif [[ -n "${USERPROFILE:-}" ]]; then
-            avd_home_for_appium="$USERPROFILE/.android/avd"
-        fi
-    fi
-    if [[ -n "$avd_home_for_appium" ]]; then
-        avd_home_for_appium=${avd_home_for_appium//\\//}
-        if [[ ! -d "$avd_home_for_appium" ]]; then
-            echo "[ERROR] AVD directory not found: $avd_home_for_appium" >&2
-            return 1
-        fi
-        if command -v cygpath >/dev/null 2>&1; then
-            if ! avd_home_for_appium=$(cygpath -m -- "$avd_home_for_appium"); then
-                echo '[ERROR] Could not convert the AVD directory path for Appium.' >&2
-                return 1
-            fi
-        fi
-        export ANDROID_AVD_HOME="$avd_home_for_appium"
-        echo "[INFO] Appium AVD directory: $ANDROID_AVD_HOME"
-    fi
-
-    if ! command -v curl >/dev/null 2>&1; then
-        echo '[ERROR] curl is required to check Appium readiness.' >&2
-        return 1
-    fi
-    if curl --noproxy '*' -s --max-time 1 -o /dev/null "$url" 2>/dev/null; then
-        echo "[ERROR] A server already responds on port $appium_port. Stop the existing Appium server first." >&2
-        return 1
-    fi
-    mkdir -p -- "${appium_log_dir:-scenario-logs}" || return 1
-
-    # Start Node directly so the stored PID belongs to the server process.
-    "$node_cmd" "$appium_js" --address "$appium_host" --port "$appium_port" \
-        </dev/null > "$appium_log" 2>&1 &
-    appium_pid=$!
-
-    for ((attempt=0; attempt<30; attempt++)); do
-        kill -0 "$appium_pid" 2>/dev/null || break
-        if curl --noproxy '*' -fsS --max-time 1 "$url" 2>/dev/null |
-            grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
-            if kill -0 "$appium_pid" 2>/dev/null; then
-                echo "Appium ready: http://$appium_host:$appium_port"
-                return 0
-            fi
-        fi
-        sleep 1
-    done
-
-    echo "[ERROR] Appium did not become ready. See $appium_log" >&2
-    stop_appium
-    return 1
+    private static void runHelper(Path script, String action, int timeoutSeconds, String... extraArgs)
+            throws Exception {
+        Path logDirectory = Paths.get("emulator-restart-logs").toAbsolutePath().normalize();
+        Files.createDirectories(logDirectory);
+        Path helperLog = Files.createTempFile(logDirectory, action + "-", ".log");
+        System.out.println("[INFO] Emulator " + action + " script: " + script);
+        System.out.println("[INFO] Emulator " + action + " log: " + helperLog);
+        List<String> command = new ArrayList<>(Arrays.asList(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", script.toString(), "-AvdName", AVD_NAME));
+        command.addAll(Arrays.asList(extraArgs));
+        // ANDROID_EMULATOR_PIN is inherited from the environment, never added to arguments.
+        Process process = new ProcessBuilder(command)
+                .redirectErrorStream(true).redirectOutput(helperLog.toFile()).start();
+        try {
+            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+            String output = new String(Files.readAllBytes(helperLog), StandardCharsets.UTF_8);
+            if (!output.isEmpty()) { System.out.print(output); }
+            if (!finished) {
+                throw new IllegalStateException("Timed out during emulator " + action + ": " + AVD_NAME
+                        + ". PowerShell log: " + helperLog);
+            }
+            int exitCode = process.exitValue();
+            System.out.println("[INFO] Emulator " + action + " exit code: " + exitCode);
+            if (exitCode != 0) {
+                throw new IllegalStateException("Could not " + action + " AVD: " + AVD_NAME
+                        + ". PowerShell exit code: " + exitCode + ". Script: " + script
+                        + ". Log: " + helperLog + System.lineSeparator() + output);
+            }
+        } finally {
+            if (process.isAlive()) { process.destroyForcibly(); }
+        }
+    }
 }
