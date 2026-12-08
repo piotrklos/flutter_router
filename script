@@ -1,92 +1,98 @@
-// Add the same package declaration as your existing Cucumber hooks above the imports.
-import io.cucumber.java.Before;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
-import java.util.concurrent.TimeUnit;
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string] $AvdName
+)
 
-public class PeriodicEmulatorRestartHooks {
-    private static final int RESTART_EVERY = 10;
-    private static final String AVD_NAME = "AVD_NAME";
-    private static final int EMULATOR_PORT = 5554;
-    private static int scenariosStarted = 0;
+$ErrorActionPreference = 'Stop'
+$escapedName = [regex]::Escape($AvdName)
+$nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
+$avdPattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
+$emulatorFilter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
 
-    // Sequential scenarios only. Run before the hook that creates AndroidDriver.
-    @Before(order = Integer.MIN_VALUE)
-    public void restartEmulatorPeriodically() throws Exception {
-        // Validate startup configuration before stopping the current emulator.
-        Path startScript = requireScript("emulator.start.script", "tools/start-and-unlock-emulator.ps1");
-        int startTimeout = Integer.getInteger("emulator.start.timeout.seconds", 420);
-        if (startTimeout <= 0) {
-            throw new IllegalArgumentException("emulator.start.timeout.seconds must be positive.");
+function Get-TargetEmulatorProcesses {
+    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter $emulatorFilter -ErrorAction Stop)
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate.CommandLine)) {
+            throw "Cannot inspect emulator PID $($candidate.ProcessId). Run the tests as the same Windows user as the emulator."
         }
-        if (EMULATOR_PORT < 5554 || EMULATOR_PORT > 5682 || EMULATOR_PORT % 2 != 0) {
-            throw new IllegalArgumentException("EMULATOR_PORT must be even and between 5554 and 5682.");
-        }
-        boolean shouldRestart = scenariosStarted % RESTART_EVERY == 0;
-        System.out.printf("[INFO] Emulator restart check: scenario=%d, interval=%d, restart=%s.%n",
-                scenariosStarted + 1, RESTART_EVERY, shouldRestart);
-        if (shouldRestart) {
-            Path stopScript = requireScript("emulator.stop.script", "tools/force-stop-emulator.ps1");
-            System.out.printf("[INFO] Restarting AVD '%s' before scenario %d.%n",
-                    AVD_NAME, scenariosStarted + 1);
-            runHelper(stopScript, "stop", 90);
-        }
-        // The helper reuses a running AVD and submits the PIN only for the first unlock.
-        // This must finish before the existing hook constructs AndroidDriver.
-        runHelper(startScript, "start", startTimeout, "-EmulatorPort", Integer.toString(EMULATOR_PORT));
-        scenariosStarted++;
+        if ($candidate.CommandLine -match $avdPattern) { $candidate }
+    }
+}
+
+try {
+    Write-Host "[INFO] Emulator helper script: $PSCommandPath"
+    # Validate the assembled pattern before querying or terminating processes.
+    [void][regex]::new($avdPattern)
+    # Stop the launcher first when present; its child processes belong to this AVD.
+    $targets = @(Get-TargetEmulatorProcesses | Sort-Object {
+        if ($_.Name -ieq 'emulator.exe') { 0 } else { 1 }
+    })
+    if ($targets.Count -eq 0) {
+        Write-Host "[INFO] No running emulator matched AVD '$AvdName'."
+        exit 0
     }
 
-    private static Path requireScript(String property, String defaultPath) {
-        Path script = Paths.get(System.getProperty(property, defaultPath)).toAbsolutePath().normalize();
-        if (!Files.isRegularFile(script)) {
-            throw new IllegalStateException("Emulator helper script not found: " + script
-                    + ". Working directory: " + System.getProperty("user.dir")
-                    + ". Copy the .ps1 file there or set -D" + property + " to its full path.");
-        }
-        return script;
-    }
-
-    private static void runHelper(Path script, String action, int timeoutSeconds, String... extraArgs)
-            throws Exception {
-        Path logDirectory = Paths.get("emulator-restart-logs").toAbsolutePath().normalize();
-        Files.createDirectories(logDirectory);
-        Path helperLog = Files.createTempFile(logDirectory, action + "-", ".log");
-        System.out.println("[INFO] Emulator " + action + " script: " + script);
-        System.out.println("[INFO] Emulator " + action + " log: " + helperLog);
-        List<String> command = new ArrayList<>(Arrays.asList(
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", script.toString(), "-AvdName", AVD_NAME));
-        command.addAll(Arrays.asList(extraArgs));
-        // ANDROID_EMULATOR_PIN is inherited from the environment, never added to arguments.
-        Process process = new ProcessBuilder(command)
-                .redirectErrorStream(true).redirectOutput(helperLog.toFile()).start();
+    foreach ($target in $targets) {
+        $nativeId = [int]$target.ProcessId
+        $handle = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
+        if ($null -eq $handle) { continue }
         try {
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                process.waitFor(5, TimeUnit.SECONDS);
+            # Hold the process handle and recheck identity before using its PID.
+            try {
+                # Call the getter explicitly so PowerShell does not hide its exception.
+                $heldHandle = $handle.get_Handle()
+                if ($null -eq $heldHandle -or $heldHandle -eq [IntPtr]::Zero) {
+                    throw "Cannot open a handle for emulator PID $nativeId."
+                }
             }
-            String output = new String(Files.readAllBytes(helperLog), StandardCharsets.UTF_8);
-            if (!output.isEmpty()) { System.out.print(output); }
-            if (!finished) {
-                throw new IllegalStateException("Timed out during emulator " + action + ": " + AVD_NAME
-                        + ". PowerShell log: " + helperLog);
+            catch {
+                # The launcher may have already terminated this child process.
+                # Requery current process identity; a Process object alone can be stale.
+                $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
+                if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
+                    ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
+                    continue
+                }
+                throw
             }
-            int exitCode = process.exitValue();
-            System.out.println("[INFO] Emulator " + action + " exit code: " + exitCode);
-            if (exitCode != 0) {
-                throw new IllegalStateException("Could not " + action + " AVD: " + AVD_NAME
-                        + ". PowerShell exit code: " + exitCode + ". Script: " + script
-                        + ". Log: " + helperLog + System.lineSeparator() + output);
+            $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
+            if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
+                ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
+                continue
             }
-        } finally {
-            if (process.isAlive()) { process.destroyForcibly(); }
+
+            Write-Host "[INFO] Force-stopping AVD '$AvdName', PID $nativeId."
+            $killArgs = @('/PID', "$nativeId", '/T', '/F')
+            Start-Process -FilePath 'taskkill.exe' -ArgumentList $killArgs -NoNewWindow -Wait -ErrorAction Stop
+            if (!$handle.WaitForExit(30000)) {
+                throw "Emulator PID $nativeId did not exit within 30 seconds."
+            }
+        }
+        finally {
+            if ($null -ne $handle) { $handle.Dispose() }
         }
     }
+
+    $remaining = @(Get-TargetEmulatorProcesses)
+    if ($remaining.Count -gt 0) {
+        throw "Emulator processes for AVD '$AvdName' are still running."
+    }
+    Write-Host "[INFO] AVD '$AvdName' has been stopped."
+    exit 0
+}
+catch {
+    $failure = $_
+    Write-Host "[ERROR] $($failure.Exception.Message)"
+    $cause = $failure.Exception
+    while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+    if ($cause -is [System.ComponentModel.Win32Exception]) {
+        Write-Host "[ERROR] Windows error $($cause.NativeErrorCode): $($cause.Message)"
+    }
+    Write-Host $failure.InvocationInfo.PositionMessage
+    Write-Host $failure.ScriptStackTrace
+    Write-Host "[ERROR] AVD pattern: $avdPattern"
+    exit 1
 }
