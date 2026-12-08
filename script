@@ -3,96 +3,275 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
-    [string] $AvdName
+    [string] $AvdName,
+    [ValidateRange(5554, 5682)]
+    [int] $EmulatorPort = 5554,
+    [string] $SdkRoot = '',
+    [string] $AdbPath = '',
+    [string] $EmulatorPath = '',
+    [ValidateRange(1, 600)]
+    [int] $BootTimeoutSeconds = 180,
+    [ValidateRange(1, 120)]
+    [int] $PinPromptTimeoutSeconds = 45,
+    [ValidateRange(1, 120)]
+    [int] $UnlockTimeoutSeconds = 30,
+    [ValidateNotNullOrEmpty()]
+    [ValidatePattern('^\S+$')]
+    [string] $PinEntryResourceId = 'com.android.systemui:id/pinEntry'
 )
 
 $ErrorActionPreference = 'Stop'
-$escapedName = [regex]::Escape($AvdName)
-$nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
-$avdPattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
-$emulatorFilter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
+$serial = "emulator-$EmulatorPort"
+$pin = [string]$env:ANDROID_EMULATOR_PIN
+$uiDumpPath = "/data/local/tmp/appium-pre-session-unlock-$EmulatorPort.xml"
+$uiDumpUsed = $false
+$launchRequested = $false
 
-function Get-TargetEmulatorProcesses {
-    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter $emulatorFilter -ErrorAction Stop)
-    foreach ($candidate in $candidates) {
+function Resolve-SdkTool([string] $ExplicitPath, [string] $RelativePath, [string] $CommandName) {
+    if ($ExplicitPath) {
+        if (!(Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+            throw "Android tool not found: $ExplicitPath"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitPath).Path
+    }
+    $roots = @($SdkRoot, $env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)
+    if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Android/Sdk') }
+    foreach ($root in $roots) {
+        if ($root) {
+            $candidate = Join-Path $root $RelativePath
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+    $command = Get-Command $CommandName -CommandType Application -ErrorAction SilentlyContinue
+    if ($null -ne $command) { return $command.Source }
+    throw "Cannot find $CommandName. Set ANDROID_HOME to the Android SDK directory."
+}
+
+function Invoke-Adb {
+    param([string[]] $Arguments, [switch] $AllowFailure, [switch] $Sensitive)
+    # All ADB tokens used here contain no whitespace or quotes; the PIN is numeric.
+    foreach ($token in $Arguments) {
+        if ($token -match '[\s"]') { throw 'Invalid internal ADB argument.' }
+    }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $script:AdbPath
+    $info.Arguments = $Arguments -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $info
+    try {
+        [void]$process.Start()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(10000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(2000)
+            if ($AllowFailure) { return [pscustomobject]@{ ExitCode = -1; Output = 'ADB command timed out.' } }
+            throw 'ADB command timed out after 10 seconds.'
+        }
+        $code = $process.ExitCode
+        $output = (([string]$stdout.GetAwaiter().GetResult()) + "`n" +
+                ([string]$stderr.GetAwaiter().GetResult())).Trim()
+        if ($code -ne 0 -and !$AllowFailure) {
+            if ($Sensitive) { throw "ADB PIN input failed (exit code $code)." }
+            throw "ADB command failed (exit code $code): $output"
+        }
+        return [pscustomobject]@{ ExitCode = $code; Output = $output }
+    }
+    finally { $process.Dispose() }
+}
+
+function Get-EmulatorDevices {
+    $result = Invoke-Adb -Arguments @('devices')
+    foreach ($line in ($result.Output -split '\r?\n')) {
+        if ($line -match '^(emulator-[0-9]+)\s+(\S+)') {
+            [pscustomobject]@{ Serial = $Matches[1]; State = $Matches[2] }
+        }
+    }
+}
+
+function Get-AvdName([string] $DeviceSerial) {
+    $result = Invoke-Adb -Arguments @('-s', $DeviceSerial, 'emu', 'avd', 'name') -AllowFailure
+    if ($result.ExitCode -ne 0) { return '' }
+    return (($result.Output -split '\r?\n' | Where-Object { $_ -and $_ -ne 'OK' }) -join "`n").Trim()
+}
+
+function Get-UserState {
+    $result = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'am', 'get-started-user-state', $script:userId) -AllowFailure
+    if ($result.ExitCode -eq 0) { return $result.Output.Trim() }
+    return ''
+}
+
+function Get-TargetAvdProcesses {
+    $escapedName = [regex]::Escape($AvdName)
+    $nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
+    $pattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
+    $filter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
+    foreach ($candidate in @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop)) {
         if ([string]::IsNullOrWhiteSpace($candidate.CommandLine)) {
             throw "Cannot inspect emulator PID $($candidate.ProcessId). Run the tests as the same Windows user as the emulator."
         }
-        if ($candidate.CommandLine -match $avdPattern) { $candidate }
+        if ($candidate.CommandLine -match $pattern) { $candidate }
     }
+}
+
+function Start-TargetEmulator {
+    $tool = Resolve-SdkTool $EmulatorPath 'emulator/emulator.exe' 'emulator.exe'
+    # Match the AVD directory used by appium-control.sh, including Git Bash launches.
+    $avdHome = $env:ANDROID_AVD_HOME
+    if (!$avdHome -and $env:ANDROID_EMULATOR_HOME) { $avdHome = Join-Path $env:ANDROID_EMULATOR_HOME 'avd' }
+    if (!$avdHome -and $env:ANDROID_USER_HOME) { $avdHome = Join-Path $env:ANDROID_USER_HOME 'avd' }
+    if (!$avdHome -and $env:USERPROFILE) { $avdHome = Join-Path $env:USERPROFILE '.android/avd' }
+    if ($avdHome) {
+        if (!(Test-Path -LiteralPath $avdHome -PathType Container)) {
+            throw "AVD directory not found: $avdHome. Set ANDROID_AVD_HOME to the directory containing the AVD .ini files."
+        }
+        $env:ANDROID_AVD_HOME = (Resolve-Path -LiteralPath $avdHome).Path
+        Write-Host "[INFO] Emulator AVD directory: $env:ANDROID_AVD_HOME"
+    }
+    $logDirectory = Join-Path (Get-Location).Path 'emulator-restart-logs'
+    [void][System.IO.Directory]::CreateDirectory($logDirectory)
+    $logId = [guid]::NewGuid().ToString('N')
+    $emulatorLog = Join-Path $logDirectory "emulator-$logId.log"
+    $emulatorErrorLog = Join-Path $logDirectory "emulator-$logId.stderr.log"
+    Write-Host "[INFO] Starting AVD '$AvdName' as $serial."
+    Write-Host "[INFO] Emulator logs: $emulatorLog and $emulatorErrorLog"
+    # Cold boot preserves the AVD data, PIN and enrolled fingerprints.
+    $launchArgs = @('-avd', ('"{0}"' -f $AvdName), '-port', "$EmulatorPort", '-no-snapshot')
+    Start-Process -FilePath $tool -ArgumentList $launchArgs -RedirectStandardOutput $emulatorLog `
+        -RedirectStandardError $emulatorErrorLog -ErrorAction Stop
+    $script:launchRequested = $true
 }
 
 try {
-    Write-Host "[INFO] Emulator helper script: $PSCommandPath"
-    # Validate the assembled pattern before querying or terminating processes.
-    [void][regex]::new($avdPattern)
-    # Stop the launcher first when present; its child processes belong to this AVD.
-    $targets = @(Get-TargetEmulatorProcesses | Sort-Object {
-        if ($_.Name -ieq 'emulator.exe') { 0 } else { 1 }
-    })
-    if ($targets.Count -eq 0) {
-        Write-Host "[INFO] No running emulator matched AVD '$AvdName'."
-        exit 0
-    }
+    if ($EmulatorPort % 2 -ne 0) { throw 'EmulatorPort must be even, for example 5554.' }
+    if ($AvdName -match '["\\\r\n]') { throw 'AVD name contains an unsupported character.' }
+    $AdbPath = Resolve-SdkTool $AdbPath 'platform-tools/adb.exe' 'adb.exe'
 
-    foreach ($target in $targets) {
-        $nativeId = [int]$target.ProcessId
-        $handle = Get-Process -Id $nativeId -ErrorAction SilentlyContinue
-        if ($null -eq $handle) { continue }
-        try {
-            # Hold the process handle and recheck identity before using its PID.
-            try {
-                # Call the getter explicitly so PowerShell does not hide its exception.
-                $heldHandle = $handle.get_Handle()
-                if ($null -eq $heldHandle -or $heldHandle -eq [IntPtr]::Zero) {
-                    throw "Cannot open a handle for emulator PID $nativeId."
-                }
-            }
-            catch {
-                # The launcher may have already terminated this child process.
-                # Requery current process identity; a Process object alone can be stale.
-                $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
-                if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
-                    ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
-                    continue
-                }
-                throw
-            }
-            $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $nativeId" -ErrorAction Stop
-            if ($null -eq $current -or $current.CommandLine -notmatch $avdPattern -or
-                ($current.Name -ine 'emulator.exe' -and $current.Name -notlike 'qemu-system-*.exe')) {
-                continue
-            }
-
-            Write-Host "[INFO] Force-stopping AVD '$AvdName', PID $nativeId."
-            $killArgs = @('/PID', "$nativeId", '/T', '/F')
-            Start-Process -FilePath 'taskkill.exe' -ArgumentList $killArgs -NoNewWindow -Wait -ErrorAction Stop
-            if (!$handle.WaitForExit(30000)) {
-                throw "Emulator PID $nativeId did not exit within 30 seconds."
-            }
+    # Refuse to type a PIN into a different AVD or launch a second copy of this AVD.
+    $targetOnline = $false
+    foreach ($device in @(Get-EmulatorDevices)) {
+        if ($device.State -ne 'device') {
+            if ($device.Serial -eq $serial) { continue }
+            throw "Cannot identify offline emulator '$($device.Serial)'. Wait for it or stop it before starting this AVD."
         }
-        finally {
-            if ($null -ne $handle) { $handle.Dispose() }
+        $deviceAvd = Get-AvdName $device.Serial
+        if ($device.Serial -eq $serial) {
+            if ($deviceAvd -and $deviceAvd -cne $AvdName) { throw "$serial belongs to AVD '$deviceAvd', not '$AvdName'." }
+            $targetOnline = $deviceAvd -ceq $AvdName
+        }
+        elseif (!$deviceAvd) { throw "Cannot identify AVD for $($device.Serial). Wait for it before starting this AVD." }
+        elseif ($deviceAvd -ceq $AvdName) {
+            throw "AVD '$AvdName' is already running as $($device.Serial). Set EmulatorPort to that emulator's console port."
         }
     }
 
-    $remaining = @(Get-TargetEmulatorProcesses)
-    if ($remaining.Count -gt 0) {
-        throw "Emulator processes for AVD '$AvdName' are still running."
+    # ADB can retain an offline entry after taskkill, or miss a live booting process.
+    # Check Windows processes as well before deciding whether to launch the AVD.
+    if (!$targetOnline -and @(Get-TargetAvdProcesses).Count -eq 0) {
+        Start-TargetEmulator
     }
-    Write-Host "[INFO] AVD '$AvdName' has been stopped."
+    else { Write-Host "[INFO] Using existing emulator process; waiting for $serial." }
+
+    Write-Host '[INFO] Waiting for Android to finish booting.'
+    $bootTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $bootReady = $false
+    while ($bootTimer.Elapsed.TotalSeconds -lt $BootTimeoutSeconds) {
+        $state = Invoke-Adb -Arguments @('-s', $serial, 'get-state') -AllowFailure
+        if ($state.ExitCode -eq 0 -and $state.Output -eq 'device') {
+            $deviceAvd = Get-AvdName $serial
+            if ($deviceAvd -and $deviceAvd -cne $AvdName) { throw "$serial is not the requested AVD '$AvdName'." }
+            $boot = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'getprop', 'sys.boot_completed') -AllowFailure
+            if ($deviceAvd -ceq $AvdName -and $boot.ExitCode -eq 0 -and $boot.Output -eq '1') {
+                $currentUser = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'am', 'get-current-user') -AllowFailure
+                if ($currentUser.ExitCode -eq 0 -and $currentUser.Output -match '^[0-9]+$') {
+                    $script:userId = $currentUser.Output
+                    $bootReady = $true
+                    break
+                }
+            }
+        }
+        elseif (!$launchRequested -and @(Get-TargetAvdProcesses).Count -eq 0) {
+            # A previously observed process may have exited while ADB was catching up.
+            Start-TargetEmulator
+        }
+        Start-Sleep -Seconds 1
+    }
+    if (!$bootReady) { throw "Android did not finish booting within $BootTimeoutSeconds seconds. See emulator logs." }
+
+    $userState = Get-UserState
+    if ($userState -notin @('RUNNING_LOCKED', 'RUNNING_UNLOCKING', 'RUNNING_UNLOCKED')) {
+        throw 'Cannot determine the Android user unlock state. Check am get-started-user-state in ADB.'
+    }
+    if ($userState -eq 'RUNNING_LOCKED') {
+        if ($pin -notmatch '^[0-9]+$') {
+            throw 'Set ANDROID_EMULATOR_PIN to the emulator PIN before running Maven. The PIN must contain digits only.'
+        }
+        Write-Host '[INFO] First unlock is required. Waking the screen and opening the PIN keypad.'
+        [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'keyevent', '224'))
+        [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'wm', 'dismiss-keyguard'))
+
+        # Wait for the real PIN entry field, not a fixed delay after boot.
+        $promptTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $promptReady = $false
+        while ($promptTimer.Elapsed.TotalSeconds -lt $PinPromptTimeoutSeconds) {
+            if ((Get-UserState) -in @('RUNNING_UNLOCKING', 'RUNNING_UNLOCKED')) { break }
+            $uiDumpUsed = $true
+            [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'rm', '-f', $uiDumpPath) -AllowFailure)
+            $dump = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'uiautomator', 'dump', '--compressed', $uiDumpPath) -AllowFailure
+            if ($dump.ExitCode -eq 0) {
+                $source = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'cat', $uiDumpPath) -AllowFailure
+                if ($source.ExitCode -eq 0) {
+                    try {
+                        [xml]$hierarchy = $source.Output
+                        $pinNodes = @($hierarchy.SelectNodes('//node') | Where-Object {
+                            $_.'resource-id' -eq $PinEntryResourceId -and $_.enabled -ne 'false'
+                        })
+                        if ($pinNodes.Count -gt 0) { $promptReady = $true; break }
+                    }
+                    catch { # Android may still be rebuilding the UI hierarchy.
+                    }
+                }
+            }
+            Start-Sleep -Seconds 1
+        }
+        if ((Get-UserState) -eq 'RUNNING_LOCKED') {
+            if (!$promptReady) {
+                throw "PIN keypad was not ready within $PinPromptTimeoutSeconds seconds. Expected resource ID: $PinEntryResourceId"
+            }
+            # Submit the PIN once. Repeating it could append digits or trigger a lockout.
+            Write-Host '[INFO] PIN keypad is ready. Submitting the PIN.'
+            [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'text', $pin) -Sensitive)
+            Start-Sleep -Seconds 1
+            if ((Get-UserState) -eq 'RUNNING_LOCKED') {
+                [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'keyevent', '66'))
+            }
+        }
+    }
+
+    $unlockTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Get-UserState) -ne 'RUNNING_UNLOCKED') {
+        if ($unlockTimer.Elapsed.TotalSeconds -ge $UnlockTimeoutSeconds) {
+            throw "Android is still locked after $UnlockTimeoutSeconds seconds. Check the emulator PIN screen. The PIN was not retried."
+        }
+        Start-Sleep -Seconds 1
+    }
+    Write-Host "[INFO] $serial is RUNNING_UNLOCKED. Appium may now create the session."
     exit 0
 }
 catch {
-    $failure = $_
-    Write-Host "[ERROR] $($failure.Exception.Message)"
-    $cause = $failure.Exception
-    while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
-    if ($cause -is [System.ComponentModel.Win32Exception]) {
-        Write-Host "[ERROR] Windows error $($cause.NativeErrorCode): $($cause.Message)"
-    }
-    Write-Host $failure.InvocationInfo.PositionMessage
-    Write-Host $failure.ScriptStackTrace
-    Write-Host "[ERROR] AVD pattern: $avdPattern"
+    # Do not print command arguments, a stack trace or the PIN.
+    $message = [string]$_.Exception.Message
+    if ($pin) { $message = $message.Replace($pin, '[REDACTED]') }
+    Write-Host "[ERROR] $message"
     exit 1
+}
+finally {
+    if ($uiDumpUsed) {
+        try { [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'rm', '-f', $uiDumpPath) -AllowFailure) }
+        catch { }
+    }
 }
