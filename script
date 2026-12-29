@@ -1,277 +1,61 @@
-#requires -Version 5.1
-[CmdletBinding()]
-param(
-    [Parameter(Mandatory = $true)]
-    [ValidateNotNullOrEmpty()]
-    [string] $AvdName,
-    [ValidateRange(5554, 5682)]
-    [int] $EmulatorPort = 5554,
-    [string] $SdkRoot = '',
-    [string] $AdbPath = '',
-    [string] $EmulatorPath = '',
-    [ValidateRange(1, 600)]
-    [int] $BootTimeoutSeconds = 180,
-    [ValidateRange(1, 120)]
-    [int] $PinPromptTimeoutSeconds = 45,
-    [ValidateRange(1, 120)]
-    [int] $UnlockTimeoutSeconds = 30,
-    [ValidateNotNullOrEmpty()]
-    [ValidatePattern('^\S+$')]
-    [string] $PinEntryResourceId = 'com.android.systemui:id/pinEntry'
-)
+# syntax=docker/dockerfile:1
+# Build this image for linux/amd64, even on an Apple Silicon Mac.
+FROM ubuntu:24.04 AS toolchain
 
-$ErrorActionPreference = 'Stop'
-$serial = "emulator-$EmulatorPort"
-$pin = [string]$env:ANDROID_EMULATOR_PIN
-$uiDumpPath = "/data/local/tmp/appium-pre-session-unlock-$EmulatorPort.xml"
-$uiDumpUsed = $false
-$launchRequested = $false
+ARG FLUTTER_VERSION=3.44.0
+ARG JAVA_VERSION=21
+ARG ANDROID_TOOLS_VERSION=15859902
+ARG ANDROID_API=36
+ARG ANDROID_BUILD_TOOLS=36.0.0
+ARG ANDROID_NDK_VERSION=28.2.13676358
+ARG ANDROID_CMAKE_VERSION=3.22.1
 
-function Resolve-SdkTool([string] $ExplicitPath, [string] $RelativePath, [string] $CommandName) {
-    if ($ExplicitPath) {
-        if (!(Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
-            throw "Android tool not found: $ExplicitPath"
-        }
-        return (Resolve-Path -LiteralPath $ExplicitPath).Path
-    }
-    $roots = @($SdkRoot, $env:ANDROID_HOME, $env:ANDROID_SDK_ROOT)
-    if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Android/Sdk') }
-    foreach ($root in $roots) {
-        if ($root) {
-            $candidate = Join-Path $root $RelativePath
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-        }
-    }
-    $command = Get-Command $CommandName -CommandType Application -ErrorAction SilentlyContinue
-    if ($null -ne $command) { return $command.Source }
-    throw "Cannot find $CommandName. Set ANDROID_HOME to the Android SDK directory."
-}
+ENV JAVA_HOME=/usr/lib/jvm/java-${JAVA_VERSION}-openjdk-amd64 \
+    FLUTTER_HOME=/opt/flutter \
+    FLUTTER_ROOT=/opt/flutter \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    PUB_CACHE=/opt/pub-cache \
+    GRADLE_USER_HOME=/opt/gradle-cache
 
-function Invoke-Adb {
-    param([string[]] $Arguments, [switch] $AllowFailure, [switch] $Sensitive)
-    # All ADB tokens used here contain no whitespace or quotes; the PIN is numeric.
-    foreach ($token in $Arguments) {
-        if ($token -match '[\s"]') { throw 'Invalid internal ADB argument.' }
-    }
-    $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $script:AdbPath
-    $info.Arguments = $Arguments -join ' '
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $info
-    try {
-        [void]$process.Start()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(10000)) {
-            $process.Kill()
-            [void]$process.WaitForExit(2000)
-            if ($AllowFailure) { return [pscustomobject]@{ ExitCode = -1; Output = 'ADB command timed out.' } }
-            throw 'ADB command timed out after 10 seconds.'
-        }
-        $code = $process.ExitCode
-        $output = (([string]$stdout.GetAwaiter().GetResult()) + "`n" +
-                ([string]$stderr.GetAwaiter().GetResult())).Trim()
-        if ($code -ne 0 -and !$AllowFailure) {
-            if ($Sensitive) { throw "ADB PIN input failed (exit code $code)." }
-            throw "ADB command failed (exit code $code): $output"
-        }
-        return [pscustomobject]@{ ExitCode = $code; Output = $output }
-    }
-    finally { $process.Dispose() }
-}
+ENV PATH="${FLUTTER_HOME}/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${JAVA_HOME}/bin:${PATH}"
 
-function Get-EmulatorDevices {
-    $result = Invoke-Adb -Arguments @('devices')
-    foreach ($line in ($result.Output -split '\r?\n')) {
-        if ($line -match '^(emulator-[0-9]+)\s+(\S+)') {
-            [pscustomobject]@{ Serial = $Matches[1]; State = $Matches[2] }
-        }
-    }
-}
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       ca-certificates curl git unzip zip xz-utils libglu1-mesa libstdc++6 \
+       openjdk-${JAVA_VERSION}-jdk-headless \
+    && rm -rf /var/lib/apt/lists/*
 
-function Get-AvdName([string] $DeviceSerial) {
-    $result = Invoke-Adb -Arguments @('-s', $DeviceSerial, 'emu', 'avd', 'name') -AllowFailure
-    if ($result.ExitCode -ne 0) { return '' }
-    return (($result.Output -split '\r?\n' | Where-Object { $_ -and $_ -ne 'OK' }) -join "`n").Trim()
-}
+# Install Android command-line tools for Linux x86_64.
+RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
+    && curl -fsSL --retry 3 \
+       "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_TOOLS_VERSION}_latest.zip" \
+       -o /tmp/android-tools.zip \
+    && unzip -q /tmp/android-tools.zip -d /tmp/android-tools \
+    && mv /tmp/android-tools/cmdline-tools "${ANDROID_HOME}/cmdline-tools/latest" \
+    && rm -rf /tmp/android-tools /tmp/android-tools.zip
 
-function Get-UserState {
-    $result = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'am', 'get-started-user-state', $script:userId) -AllowFailure
-    if ($result.ExitCode -eq 0) { return $result.Output.Trim() }
-    return ''
-}
+# Build this image only if you accept the Android SDK license terms.
+RUN yes | sdkmanager --sdk_root="${ANDROID_HOME}" --licenses > /dev/null \
+    && sdkmanager --sdk_root="${ANDROID_HOME}" --install \
+       "platform-tools" \
+       "platforms;android-${ANDROID_API}" \
+       "build-tools;${ANDROID_BUILD_TOOLS}" \
+       "ndk;${ANDROID_NDK_VERSION}" \
+       "cmake;${ANDROID_CMAKE_VERSION}"
 
-function Get-TargetAvdProcesses {
-    $escapedName = [regex]::Escape($AvdName)
-    $nameToken = '(?:"' + $escapedName + '"|' + $escapedName + ')'
-    $pattern = '(?:^|\s)(?:(?:"-avd"|-avd)\s+' + $nameToken + '|@' + $nameToken + '|"@' + $escapedName + '")(?=\s|$)'
-    $filter = "Name = 'emulator.exe' OR Name LIKE 'qemu-system-%.exe'"
-    foreach ($candidate in @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop)) {
-        if ([string]::IsNullOrWhiteSpace($candidate.CommandLine)) {
-            throw "Cannot inspect emulator PID $($candidate.ProcessId). Run the tests as the same Windows user as the emulator."
-        }
-        if ($candidate.CommandLine -match $pattern) { $candidate }
-    }
-}
+# Install the selected Flutter (and bundled Dart) version.
+RUN git clone --depth 1 --branch "${FLUTTER_VERSION}" \
+       https://github.com/flutter/flutter.git "${FLUTTER_HOME}" \
+    && flutter config --no-analytics \
+    && flutter config --android-sdk "${ANDROID_HOME}" --jdk-dir "${JAVA_HOME}" \
+    && flutter precache --android \
+    && flutter --version
 
-function Start-TargetEmulator {
-    $tool = Resolve-SdkTool $EmulatorPath 'emulator/emulator.exe' 'emulator.exe'
-    # Match the AVD directory used by appium-control.sh, including Git Bash launches.
-    $avdHome = $env:ANDROID_AVD_HOME
-    if (!$avdHome -and $env:ANDROID_EMULATOR_HOME) { $avdHome = Join-Path $env:ANDROID_EMULATOR_HOME 'avd' }
-    if (!$avdHome -and $env:ANDROID_USER_HOME) { $avdHome = Join-Path $env:ANDROID_USER_HOME 'avd' }
-    if (!$avdHome -and $env:USERPROFILE) { $avdHome = Join-Path $env:USERPROFILE '.android/avd' }
-    if ($avdHome) {
-        if (!(Test-Path -LiteralPath $avdHome -PathType Container)) {
-            throw "AVD directory not found: $avdHome. Set ANDROID_AVD_HOME to the directory containing the AVD .ini files."
-        }
-        $env:ANDROID_AVD_HOME = (Resolve-Path -LiteralPath $avdHome).Path
-        Write-Host "[INFO] Emulator AVD directory: $env:ANDROID_AVD_HOME"
-    }
-    $logDirectory = Join-Path (Get-Location).Path 'emulator-restart-logs'
-    [void][System.IO.Directory]::CreateDirectory($logDirectory)
-    $logId = [guid]::NewGuid().ToString('N')
-    $emulatorLog = Join-Path $logDirectory "emulator-$logId.log"
-    $emulatorErrorLog = Join-Path $logDirectory "emulator-$logId.stderr.log"
-    Write-Host "[INFO] Starting AVD '$AvdName' as $serial."
-    Write-Host "[INFO] Emulator logs: $emulatorLog and $emulatorErrorLog"
-    # Cold boot preserves the AVD data, PIN and enrolled fingerprints.
-    $launchArgs = @('-avd', ('"{0}"' -f $AvdName), '-port', "$EmulatorPort", '-no-snapshot')
-    Start-Process -FilePath $tool -ArgumentList $launchArgs -RedirectStandardOutput $emulatorLog `
-        -RedirectStandardError $emulatorErrorLog -ErrorAction Stop
-    $script:launchRequested = $true
-}
+WORKDIR /workspace
 
-try {
-    if ($EmulatorPort % 2 -ne 0) { throw 'EmulatorPort must be even, for example 5554.' }
-    if ($AvdName -match '["\\\r\n]') { throw 'AVD name contains an unsupported character.' }
-    $AdbPath = Resolve-SdkTool $AdbPath 'platform-tools/adb.exe' 'adb.exe'
+# Target 'toolchain' is a reusable base without project-specific dependencies.
+# Target 'offline' is prepared for the example app in the build context.
+FROM toolchain AS offline
 
-    # Refuse to type a PIN into a different AVD or launch a second copy of this AVD.
-    $targetOnline = $false
-    foreach ($device in @(Get-EmulatorDevices)) {
-        if ($device.State -ne 'device') {
-            if ($device.Serial -eq $serial) { continue }
-            throw "Cannot identify offline emulator '$($device.Serial)'. Wait for it or stop it before starting this AVD."
-        }
-        $deviceAvd = Get-AvdName $device.Serial
-        if ($device.Serial -eq $serial) {
-            if ($deviceAvd -and $deviceAvd -cne $AvdName) { throw "$serial belongs to AVD '$deviceAvd', not '$AvdName'." }
-            $targetOnline = $deviceAvd -ceq $AvdName
-        }
-        elseif (!$deviceAvd) { throw "Cannot identify AVD for $($device.Serial). Wait for it before starting this AVD." }
-        elseif ($deviceAvd -ceq $AvdName) {
-            throw "AVD '$AvdName' is already running as $($device.Serial). Set EmulatorPort to that emulator's console port."
-        }
-    }
-
-    # ADB can retain an offline entry after taskkill, or miss a live booting process.
-    # Check Windows processes as well before deciding whether to launch the AVD.
-    if (!$targetOnline -and @(Get-TargetAvdProcesses).Count -eq 0) {
-        Start-TargetEmulator
-    }
-    else { Write-Host "[INFO] Using existing emulator process; waiting for $serial." }
-
-    Write-Host '[INFO] Waiting for Android to finish booting.'
-    $bootTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $bootReady = $false
-    while ($bootTimer.Elapsed.TotalSeconds -lt $BootTimeoutSeconds) {
-        $state = Invoke-Adb -Arguments @('-s', $serial, 'get-state') -AllowFailure
-        if ($state.ExitCode -eq 0 -and $state.Output -eq 'device') {
-            $deviceAvd = Get-AvdName $serial
-            if ($deviceAvd -and $deviceAvd -cne $AvdName) { throw "$serial is not the requested AVD '$AvdName'." }
-            $boot = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'getprop', 'sys.boot_completed') -AllowFailure
-            if ($deviceAvd -ceq $AvdName -and $boot.ExitCode -eq 0 -and $boot.Output -eq '1') {
-                $currentUser = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'am', 'get-current-user') -AllowFailure
-                if ($currentUser.ExitCode -eq 0 -and $currentUser.Output -match '^[0-9]+$') {
-                    $script:userId = $currentUser.Output
-                    $bootReady = $true
-                    break
-                }
-            }
-        }
-        elseif (!$launchRequested -and @(Get-TargetAvdProcesses).Count -eq 0) {
-            # A previously observed process may have exited while ADB was catching up.
-            Start-TargetEmulator
-        }
-        Start-Sleep -Seconds 1
-    }
-    if (!$bootReady) { throw "Android did not finish booting within $BootTimeoutSeconds seconds. See emulator logs." }
-
-    $userState = Get-UserState
-    if ($userState -notin @('RUNNING_LOCKED', 'RUNNING_UNLOCKING', 'RUNNING_UNLOCKED')) {
-        throw 'Cannot determine the Android user unlock state. Check am get-started-user-state in ADB.'
-    }
-    if ($userState -eq 'RUNNING_LOCKED') {
-        if ($pin -notmatch '^[0-9]+$') {
-            throw 'Set ANDROID_EMULATOR_PIN to the emulator PIN before running Maven. The PIN must contain digits only.'
-        }
-        Write-Host '[INFO] First unlock is required. Waking the screen and opening the PIN keypad.'
-        [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'keyevent', '224'))
-        [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'wm', 'dismiss-keyguard'))
-
-        # Wait for the real PIN entry field, not a fixed delay after boot.
-        $promptTimer = [System.Diagnostics.Stopwatch]::StartNew()
-        $promptReady = $false
-        while ($promptTimer.Elapsed.TotalSeconds -lt $PinPromptTimeoutSeconds) {
-            if ((Get-UserState) -in @('RUNNING_UNLOCKING', 'RUNNING_UNLOCKED')) { break }
-            $uiDumpUsed = $true
-            [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'rm', '-f', $uiDumpPath) -AllowFailure)
-            $dump = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'uiautomator', 'dump', '--compressed', $uiDumpPath) -AllowFailure
-            if ($dump.ExitCode -eq 0) {
-                $source = Invoke-Adb -Arguments @('-s', $serial, 'shell', 'cat', $uiDumpPath) -AllowFailure
-                if ($source.ExitCode -eq 0) {
-                    try {
-                        [xml]$hierarchy = $source.Output
-                        $pinNodes = @($hierarchy.SelectNodes('//node') | Where-Object {
-                            $_.'resource-id' -eq $PinEntryResourceId -and $_.enabled -ne 'false'
-                        })
-                        if ($pinNodes.Count -gt 0) { $promptReady = $true; break }
-                    }
-                    catch { # Android may still be rebuilding the UI hierarchy.
-                    }
-                }
-            }
-            Start-Sleep -Seconds 1
-        }
-        if ((Get-UserState) -eq 'RUNNING_LOCKED') {
-            if (!$promptReady) {
-                throw "PIN keypad was not ready within $PinPromptTimeoutSeconds seconds. Expected resource ID: $PinEntryResourceId"
-            }
-            # Submit the PIN once. Repeating it could append digits or trigger a lockout.
-            Write-Host '[INFO] PIN keypad is ready. Submitting the PIN.'
-            [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'text', $pin) -Sensitive)
-            Start-Sleep -Seconds 1
-            if ((Get-UserState) -eq 'RUNNING_LOCKED') {
-                [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'input', 'keyevent', '66'))
-            }
-        }
-    }
-
-    $unlockTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    while ((Get-UserState) -ne 'RUNNING_UNLOCKED') {
-        if ($unlockTimer.Elapsed.TotalSeconds -ge $UnlockTimeoutSeconds) {
-            throw "Android is still locked after $UnlockTimeoutSeconds seconds. Check the emulator PIN screen. The PIN was not retried."
-        }
-        Start-Sleep -Seconds 1
-    }
-    Write-Host "[INFO] $serial is RUNNING_UNLOCKED. Appium may now create the session."
-    exit 0
-}
-catch {
-    # Do not print command arguments, a stack trace or the PIN.
-    $message = [string]$_.Exception.Message
-    if ($pin) { $message = $message.Replace($pin, '[REDACTED]') }
-    Write-Host "[ERROR] $message"
-    exit 1
-}
-finally {
-    if ($uiDumpUsed) {
-        try { [void](Invoke-Adb -Arguments @('-s', $serial, 'shell', 'rm', '-f', $uiDumpPath) -AllowFailure) }
-        catch { }
-    }
-}
+ARG APP_DIR=example
